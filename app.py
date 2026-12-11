@@ -12,6 +12,26 @@ st.set_page_config(page_title="60 分K 價位重疊策略分析器", layout="wid
 
 DEFAULT_WATCHLIST = ["2330.TW", "2308.TW", "2454.TW", "3037.TW", "QQQ"]
 
+KNOWN_STOCK_NAMES: Dict[str, str] = {
+    "2330": "台積電",
+    "2308": "台達電",
+    "2454": "聯發科",
+    "3037": "欣興",
+    "3189": "景碩",
+    "6510": "精測",
+    "3491": "昇達科",
+    "0050": "元大台灣50",
+    "2317": "鴻海",
+    "2412": "中華電",
+    "AAPL": "蘋果",
+    "NVDA": "輝達",
+    "TSLA": "特斯拉",
+    "MSFT": "微軟",
+    "QQQ": "那斯達克100 ETF",
+    "VOO": "標普500 ETF",
+    "SPY": "標普500 ETF",
+}
+
 # 預設示範帳號（密碼皆為 1234，建議上線前改為自己的帳號密碼或放到 st.secrets）
 FALLBACK_USERS: Dict[str, Dict[str, str]] = {
     "oscar": {
@@ -54,7 +74,9 @@ def _load_users() -> Dict[str, Dict[str, str]]:
     return users if users else FALLBACK_USERS
 
 
-def _verify_login(username: str, password: str, users: Dict[str, Dict[str, str]]) -> Optional[Tuple[str, str]]:
+def _verify_login(
+    username: str, password: str, users: Dict[str, Dict[str, str]]
+) -> Optional[Tuple[str, str]]:
     u = username.strip().lower()
     if not u or not password:
         return None
@@ -64,6 +86,33 @@ def _verify_login(username: str, password: str, users: Dict[str, Dict[str, str]]
     if _hash_password(password) == record["password_hash"]:
         return u, record.get("display_name", u)
     return None
+
+
+def normalize_ticker(raw_ticker: str) -> str:
+    t = raw_ticker.strip().upper()
+    if t.isdigit() and 4 <= len(t) <= 6:
+        return f"{t}.TW"
+    return t
+
+
+@st.cache_data(ttl=86400)
+def get_stock_label(ticker: str) -> str:
+    """回傳例如 '台積電 2330' 或 '欣興 3037' 的顯示名稱"""
+    clean_ticker = normalize_ticker(ticker)
+    base_code = clean_ticker.replace(".TW", "").replace(".TWO", "")
+
+    if base_code in KNOWN_STOCK_NAMES:
+        return f"{KNOWN_STOCK_NAMES[base_code]} {base_code}"
+
+    try:
+        info = yf.Ticker(clean_ticker).info or {}
+        name = info.get("longName") or info.get("shortName") or ""
+        if name:
+            return f"{name} ({clean_ticker})"
+    except Exception:
+        pass
+
+    return clean_ticker
 
 
 # ---------------------------------------------------------------------------
@@ -109,7 +158,6 @@ def _get_gsheets_worksheet():
 
 
 def load_user_watchlist(username: str) -> List[str]:
-    # 1. 若有設定 Google Sheets，先從雲端試算表讀取該帳號清單
     if _has_gsheets_config():
         try:
             ws = _get_gsheets_worksheet()
@@ -117,30 +165,31 @@ def load_user_watchlist(username: str) -> List[str]:
             for row in records:
                 if str(row.get("username", "")).strip().lower() == username:
                     raw_tickers = row.get("tickers_json", "[]")
-                    parsed = json.loads(raw_tickers) if isinstance(raw_tickers, str) else list(raw_tickers)
-                    clean = [str(t).strip().upper() for t in parsed if str(t).strip()]
+                    parsed = (
+                        json.loads(raw_tickers)
+                        if isinstance(raw_tickers, str)
+                        else list(raw_tickers)
+                    )
+                    clean = [normalize_ticker(str(t)) for t in parsed if str(t).strip()]
                     return clean if clean else DEFAULT_WATCHLIST.copy()
         except Exception as exc:
-            st.sidebar.warning(f"讀取雲端自選股失敗，改用本機工作階段：{exc}")
+            st.sidebar.warning(f"讀取雲端自選股失敗，改用網址參數：{exc}")
 
-    # 2. 退回網址參數或預設清單
     raw_q = st.query_params.get("watch", "")
-    q_list = [s.strip().upper() for s in str(raw_q).split(",") if s.strip()]
+    q_list = [normalize_ticker(s) for s in str(raw_q).split(",") if s.strip()]
     return q_list if q_list else DEFAULT_WATCHLIST.copy()
 
 
 def save_user_watchlist(username: str, tickers: List[str]) -> None:
-    clean = [t.strip().upper() for t in tickers if t.strip()]
+    clean = [normalize_ticker(t) for t in tickers if t.strip()]
     if not clean:
         clean = DEFAULT_WATCHLIST.copy()
 
-    # 同步到網址參數，方便重整或存書籤
     try:
         st.query_params["watch"] = ",".join(clean)
     except Exception:
         pass
 
-    # 若有設定 Google Sheets，寫入／更新該帳號那一列
     if _has_gsheets_config():
         try:
             ws = _get_gsheets_worksheet()
@@ -165,9 +214,10 @@ def save_user_watchlist(username: str, tickers: List[str]) -> None:
 # ---------------------------------------------------------------------------
 @st.cache_data(ttl=300)
 def fetch_60m_data(ticker: str, days: int) -> pd.DataFrame:
+    symbol = normalize_ticker(ticker)
     period_days = min(max(days, 1), 730)
     df = yf.download(
-        tickers=ticker,
+        tickers=symbol,
         period=f"{period_days}d",
         interval="60m",
         auto_adjust=False,
@@ -187,7 +237,9 @@ def fetch_60m_data(ticker: str, days: int) -> pd.DataFrame:
 
 def _calc_range_overlap(df: pd.DataFrame, bin_size: float) -> pd.DataFrame:
     if df.empty or bin_size <= 0:
-        return pd.DataFrame(columns=["price_bin", "bin_low", "bin_high", "bin_mid", "overlap_count", "overlap_pct"])
+        return pd.DataFrame(
+            columns=["price_bin", "bin_low", "bin_high", "bin_mid", "overlap_count", "overlap_pct"]
+        )
 
     low_min = float(df["low"].min())
     high_max = float(df["high"].max())
@@ -205,7 +257,6 @@ def _calc_range_overlap(df: pd.DataFrame, bin_size: float) -> pd.DataFrame:
         b_low = float(edges[i])
         b_high = float(edges[i + 1])
         b_mid = (b_low + b_high) / 2.0
-        # 只要 K 線最高價 >= 區間下界 且 最低價 <= 區間上界，即視為價位區間重疊
         count = int(np.sum((highs >= b_low) & (lows <= b_high)))
         if count > 0:
             rows.append(
@@ -221,19 +272,32 @@ def _calc_range_overlap(df: pd.DataFrame, bin_size: float) -> pd.DataFrame:
 
     result = pd.DataFrame(rows)
     if not result.empty:
-        result = result.sort_values(by=["overlap_count", "bin_mid"], ascending=[False, True]).reset_index(drop=True)
+        result = result.sort_values(
+            by=["overlap_count", "bin_mid"], ascending=[False, True]
+        ).reset_index(drop=True)
     return result
 
 
-def build_overlap_figure(ticker: str, df: pd.DataFrame, overlap_df: pd.DataFrame, current_price: float) -> plt.Figure:
+def build_overlap_figure(
+    stock_label: str,
+    df: pd.DataFrame,
+    overlap_df: pd.DataFrame,
+    current_price: float,
+) -> plt.Figure:
     fig, (ax_price, ax_hist) = plt.subplots(
-        1, 2, figsize=(12, 5), sharey=True, gridspec_kw={"width_ratios": [2.4, 1.2], "wspace": 0.05}
+        1,
+        2,
+        figsize=(12, 5),
+        sharey=True,
+        gridspec_kw={"width_ratios": [2.4, 1.2], "wspace": 0.05},
     )
 
     x_idx = np.arange(len(df))
     ax_price.plot(x_idx, df["close"].to_numpy(dtype=float), label="Close (60m)", linewidth=1.4)
-    ax_price.axhline(current_price, linestyle="--", linewidth=1.1, label=f"Latest: {current_price:.2f}")
-    ax_price.set_title(f"{ticker} - 60m Close & Price Overlap")
+    ax_price.axhline(
+        current_price, linestyle="--", linewidth=1.1, label=f"Latest: {current_price:.2f}"
+    )
+    ax_price.set_title(f"{stock_label} - 60m Close & Price Overlap")
     ax_price.set_xlabel("Bar Index")
     ax_price.set_ylabel("Price")
     ax_price.grid(True, alpha=0.25)
@@ -283,11 +347,14 @@ if st.session_state.auth_user is None:
             st.sidebar.error("帳號或密碼錯誤，請再試一次。")
 
     if "auth_users" not in st.secrets:
-        st.sidebar.caption("示範帳號：`oscar` / `guest`，密碼皆為 `1234`（可在 Streamlit Secrets 設定 `auth_users`）。")
-    st.info("請先在左側邊欄輸入帳號密碼登入，即可使用你的獨立自選股清單與 60 分K 價位重疊策略分析器。")
+        st.sidebar.caption(
+            "示範帳號：`oscar` / `guest`，密碼皆為 `1234`（可在 Streamlit Secrets 設定 `auth_users`）。"
+        )
+    st.info(
+        "請先在左側邊欄輸入帳號密碼登入，即可使用你的獨立自選股清單與 60 分K 價位重疊策略分析器。"
+    )
     st.stop()
 
-# 已登入狀態
 current_user = st.session_state.auth_user
 current_display = st.session_state.auth_display_name
 
@@ -311,11 +378,13 @@ selected_watch = st.sidebar.selectbox(
     key=f"watch_select_{current_user}",
 )
 
-new_symbol = st.sidebar.text_input("新增股票代號", placeholder="例如 2330.TW 或 AAPL", key=f"new_sym_{current_user}")
+new_symbol = st.sidebar.text_input(
+    "新增股票代號", placeholder="例如 2330 或 AAPL", key=f"new_sym_{current_user}"
+)
 col_add, col_del = st.sidebar.columns(2)
 
 if col_add.button("➕ 加入", use_container_width=True):
-    sym = new_symbol.strip().upper()
+    sym = normalize_ticker(new_symbol)
     if sym and sym not in st.session_state.watchlist:
         st.session_state.watchlist.append(sym)
         save_user_watchlist(current_user, st.session_state.watchlist)
@@ -342,41 +411,51 @@ st.caption(f"目前使用者：{current_display}（`{current_user}`）｜自選�
 
 col_t, col_d, col_b = st.columns([2, 1, 1])
 with col_t:
-    ticker = st.text_input("查詢股票代號", value=selected_watch).strip().upper()
+    raw_input_ticker = st.text_input("查詢股票代號", value=selected_watch)
 with col_d:
     days = st.number_input("回看天數", min_value=1, max_value=365, value=20, step=1)
 with col_b:
-    bin_size = st.number_input("價位區間寬度（bin_size）", min_value=0.01, value=5.0, step=0.5)
+    bin_size = st.number_input(
+        "價位區間寬度（bin_size）", min_value=0.01, value=5.0, step=0.5
+    )
 
 run_btn = st.button("🚀 執行分析", type="primary")
+
+ticker = normalize_ticker(raw_input_ticker)
+stock_label = get_stock_label(ticker)
 
 if run_btn or ticker:
     if not ticker:
         st.warning("請先輸入或選擇股票代號。")
     else:
-        with st.spinner(f"正在抓取 {ticker} 近 {days} 天 60 分K 資料..."):
+        with st.spinner(f"正在抓取 {stock_label}（{ticker}）近 {days} 天 60 分K 資料..."):
             df = fetch_60m_data(ticker, int(days))
 
         if df.empty:
-            st.error(f"查無 {ticker} 的 60 分K 資料，請確認代號是否正確或稍後再試。")
+            st.error(f"查無 {stock_label}（{ticker}）的 60 分K 資料，請確認代號是否正確或稍後再試。")
         else:
             latest_price = float(df["close"].iloc[-1])
             overlap_df = _calc_range_overlap(df, float(bin_size))
+
+            st.subheader(f"📊 {stock_label}（{ticker}）")
 
             m1, m2, m3 = st.columns(3)
             m1.metric("最新收盤價（60m）", f"{latest_price:.2f}")
             m2.metric("有效 60 分K 根數", f"{len(df)}")
             if not overlap_df.empty:
                 top_row = overlap_df.iloc[0]
-                m3.metric("最高重疊區間", f"{top_row['price_bin']}（{int(top_row['overlap_count'])} 根）")
+                m3.metric(
+                    "最高重疊區間",
+                    f"{top_row['price_bin']}（{int(top_row['overlap_count'])} 根）",
+                )
             else:
                 m3.metric("最高重疊區間", "無資料")
 
-            fig = build_overlap_figure(ticker, df, overlap_df, latest_price)
+            fig = build_overlap_figure(stock_label, df, overlap_df, latest_price)
             st.pyplot(fig, use_container_width=True)
             plt.close(fig)
 
-            st.subheader("📊 價位重疊統計排行")
+            st.subheader("📋 價位重疊統計排行")
             if overlap_df.empty:
                 st.info("目前參數下沒有重疊區間，請調整 `bin_size` 或回看天數。")
             else:
