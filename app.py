@@ -1,270 +1,383 @@
+import hashlib
+import json
+from typing import Dict, List, Optional, Tuple
+
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import streamlit as st
 import yfinance as yf
 
-plt.rcParams["axes.unicode_minus"] = False
+st.set_page_config(page_title="60 分K 價位重疊策略分析器", layout="wide")
 
-st.set_page_config(page_title="60分K 價位重疊策略分析器", layout="wide")
-st.title("60 分K 價位重疊策略分析器")
-st.caption("統計近 N 個交易日 60 分K 各價位區間的重疊次數（High-Low、Body、Open、Close）")
+DEFAULT_WATCHLIST = ["2330.TW", "2308.TW", "2454.TW", "3037.TW", "QQQ"]
 
-
-def _calc_range_overlap(
-    lows: pd.Series,
-    highs: pd.Series,
-    bin_size: float,
-    total_bars: int,
-    min_bound: float,
-    max_bound: float,
-) -> dict:
-    start_p = np.floor(min_bound / bin_size) * bin_size
-    end_p = np.ceil(max_bound / bin_size) * bin_size
-    levels = np.round(np.arange(start_p, end_p + bin_size * 0.5, bin_size), 4)
-    counts = np.zeros(len(levels), dtype=int)
-
-    for lo, hi in zip(lows, highs):
-        lo_bin = np.round(np.floor(lo / bin_size) * bin_size, 4)
-        hi_bin = np.round(np.floor(hi / bin_size) * bin_size, 4)
-        hit_mask = (levels >= lo_bin) & (levels <= hi_bin)
-        counts[hit_mask] += 1
-
-    freq_df = pd.DataFrame({
-        "price_level": levels,
-        "overlap_count": counts,
-        "overlap_ratio": counts / total_bars,
-    })
-
-    max_count = int(freq_df["overlap_count"].max())
-    top_prices = freq_df[freq_df["overlap_count"] == max_count]["price_level"].tolist()
-    sorted_df = freq_df.sort_values(
-        by=["overlap_count", "price_level"], ascending=[False, True]
-    ).reset_index(drop=True)
-
-    return {
-        "max_count": max_count,
-        "top_prices": top_prices,
-        "df": freq_df,
-        "sorted_table": sorted_df,
-    }
+# 預設示範帳號（密碼皆為 1234，建議上線前改為自己的帳號密碼或放到 st.secrets）
+FALLBACK_USERS: Dict[str, Dict[str, str]] = {
+    "oscar": {
+        "display_name": "Oscar",
+        "password_hash": hashlib.sha256("1234".encode("utf-8")).hexdigest(),
+    },
+    "guest": {
+        "display_name": "訪客帳號",
+        "password_hash": hashlib.sha256("1234".encode("utf-8")).hexdigest(),
+    },
+}
 
 
+def _hash_password(password: str) -> str:
+    return hashlib.sha256(password.encode("utf-8")).hexdigest()
+
+
+def _load_users() -> Dict[str, Dict[str, str]]:
+    """
+    優先從 st.secrets["auth_users"] 讀取使用者帳號與雜湊密碼，
+    未設定時使用 FALLBACK_USERS。
+    """
+    users: Dict[str, Dict[str, str]] = {}
+    try:
+        if "auth_users" in st.secrets:
+            raw_users = dict(st.secrets["auth_users"])
+            for username, info in raw_users.items():
+                u = str(username).strip().lower()
+                info_dict = dict(info)
+                pwd_hash = str(info_dict.get("password_hash", "")).strip()
+                if not pwd_hash and "password" in info_dict:
+                    pwd_hash = _hash_password(str(info_dict["password"]))
+                if u and pwd_hash:
+                    users[u] = {
+                        "display_name": str(info_dict.get("display_name", u)),
+                        "password_hash": pwd_hash,
+                    }
+    except Exception:
+        pass
+    return users if users else FALLBACK_USERS
+
+
+def _verify_login(username: str, password: str, users: Dict[str, Dict[str, str]]) -> Optional[Tuple[str, str]]:
+    u = username.strip().lower()
+    if not u or not password:
+        return None
+    record = users.get(u)
+    if not record:
+        return None
+    if _hash_password(password) == record["password_hash"]:
+        return u, record.get("display_name", u)
+    return None
+
+
+# ---------------------------------------------------------------------------
+# 自選股儲存層：支援 Google Sheets（跨裝置永久保存）與 Session/網址備援
+# ---------------------------------------------------------------------------
+def _has_gsheets_config() -> bool:
+    try:
+        return "gsheets" in st.secrets and "gcp_service_account" in st.secrets
+    except Exception:
+        return False
+
+
+def _get_gsheets_worksheet():
+    import gspread
+    from google.oauth2.service_account import Credentials
+
+    scopes = [
+        "https://www.googleapis.com/auth/spreadsheets",
+        "https://www.googleapis.com/auth/drive",
+    ]
+    sa_info = dict(st.secrets["gcp_service_account"])
+    creds = Credentials.from_service_account_info(sa_info, scopes=scopes)
+    client = gspread.authorize(creds)
+
+    gs_cfg = dict(st.secrets["gsheets"])
+    sheet_url = str(gs_cfg.get("spreadsheet_url", "")).strip()
+    sheet_key = str(gs_cfg.get("spreadsheet_key", "")).strip()
+    worksheet_name = str(gs_cfg.get("worksheet_name", "watchlists")).strip() or "watchlists"
+
+    if sheet_url:
+        sh = client.open_by_url(sheet_url)
+    elif sheet_key:
+        sh = client.open_by_key(sheet_key)
+    else:
+        raise ValueError("缺少 spreadsheet_url 或 spreadsheet_key")
+
+    try:
+        ws = sh.worksheet(worksheet_name)
+    except gspread.WorksheetNotFound:
+        ws = sh.add_worksheet(title=worksheet_name, rows=200, cols=5)
+        ws.append_row(["username", "tickers_json"])
+    return ws
+
+
+def load_user_watchlist(username: str) -> List[str]:
+    # 1. 若有設定 Google Sheets，先從雲端試算表讀取該帳號清單
+    if _has_gsheets_config():
+        try:
+            ws = _get_gsheets_worksheet()
+            records = ws.get_all_records()
+            for row in records:
+                if str(row.get("username", "")).strip().lower() == username:
+                    raw_tickers = row.get("tickers_json", "[]")
+                    parsed = json.loads(raw_tickers) if isinstance(raw_tickers, str) else list(raw_tickers)
+                    clean = [str(t).strip().upper() for t in parsed if str(t).strip()]
+                    return clean if clean else DEFAULT_WATCHLIST.copy()
+        except Exception as exc:
+            st.sidebar.warning(f"讀取雲端自選股失敗，改用本機工作階段：{exc}")
+
+    # 2. 退回網址參數或預設清單
+    raw_q = st.query_params.get("watch", "")
+    q_list = [s.strip().upper() for s in str(raw_q).split(",") if s.strip()]
+    return q_list if q_list else DEFAULT_WATCHLIST.copy()
+
+
+def save_user_watchlist(username: str, tickers: List[str]) -> None:
+    clean = [t.strip().upper() for t in tickers if t.strip()]
+    if not clean:
+        clean = DEFAULT_WATCHLIST.copy()
+
+    # 同步到網址參數，方便重整或存書籤
+    try:
+        st.query_params["watch"] = ",".join(clean)
+    except Exception:
+        pass
+
+    # 若有設定 Google Sheets，寫入／更新該帳號那一列
+    if _has_gsheets_config():
+        try:
+            ws = _get_gsheets_worksheet()
+            records = ws.get_all_records()
+            target_row_idx = None
+            for idx, row in enumerate(records, start=2):
+                if str(row.get("username", "")).strip().lower() == username:
+                    target_row_idx = idx
+                    break
+
+            payload = json.dumps(clean, ensure_ascii=False)
+            if target_row_idx is not None:
+                ws.update_cell(target_row_idx, 2, payload)
+            else:
+                ws.append_row([username, payload])
+        except Exception as exc:
+            st.sidebar.warning(f"儲存至 Google Sheets 失敗：{exc}")
+
+
+# ---------------------------------------------------------------------------
+# 行情抓取與 60 分K 價位重疊策略邏輯
+# ---------------------------------------------------------------------------
 @st.cache_data(ttl=300)
-def fetch_60m_data(ticker: str) -> pd.DataFrame:
-    df = yf.download(ticker, period="1mo", interval="60m", auto_adjust=False, progress=False)
+def fetch_60m_data(ticker: str, days: int) -> pd.DataFrame:
+    period_days = min(max(days, 1), 730)
+    df = yf.download(
+        tickers=ticker,
+        period=f"{period_days}d",
+        interval="60m",
+        auto_adjust=False,
+        progress=False,
+    )
     if df is None or df.empty:
         return pd.DataFrame()
 
     if isinstance(df.columns, pd.MultiIndex):
         df.columns = df.columns.get_level_values(0)
-    df.columns = [str(c).lower() for c in df.columns]
 
-    idx = pd.to_datetime(df.index)
-    if idx.tz is None:
-        idx = idx.tz_localize("UTC").tz_convert("Asia/Taipei")
-    else:
-        idx = idx.tz_convert("Asia/Taipei")
-    df.index = idx
-    df = df.dropna(subset=["open", "high", "low", "close"]).sort_index()
+    df = df.rename(columns=str.lower)
+    needed = [c for c in ["open", "high", "low", "close", "volume"] if c in df.columns]
+    df = df[needed].dropna(subset=["high", "low", "close"]).copy()
     return df
 
 
-def build_overlap_figure(
-    recent_df: pd.DataFrame,
-    ticker: str,
-    days: int,
-    bin_size: float,
-    hl_res: dict,
-    body_res: dict,
-    open_res: dict,
-    close_res: dict,
-) -> plt.Figure:
-    total_bars = len(recent_df)
-    bar_h = max(bin_size * 0.85, 0.08)
-    fig, axes = plt.subplots(1, 4, figsize=(20, 7), sharey=True)
+def _calc_range_overlap(df: pd.DataFrame, bin_size: float) -> pd.DataFrame:
+    if df.empty or bin_size <= 0:
+        return pd.DataFrame(columns=["price_bin", "bin_low", "bin_high", "bin_mid", "overlap_count", "overlap_pct"])
 
-    ax_p = axes[0]
-    x_idx = np.arange(total_bars)
-    ax_p.plot(x_idx, recent_df["close"], marker="o", markersize=4, label="Close")
-    ax_p.fill_between(
-        x_idx, recent_df["low"], recent_df["high"], alpha=0.2, label="High-Low Range"
+    low_min = float(df["low"].min())
+    high_max = float(df["high"].max())
+
+    start_edge = np.floor(low_min / bin_size) * bin_size
+    end_edge = (np.floor(high_max / bin_size) + 1.0) * bin_size
+    edges = np.arange(start_edge, end_edge + bin_size * 0.5, bin_size)
+
+    rows = []
+    total_bars = len(df)
+    highs = df["high"].to_numpy(dtype=float)
+    lows = df["low"].to_numpy(dtype=float)
+
+    for i in range(len(edges) - 1):
+        b_low = float(edges[i])
+        b_high = float(edges[i + 1])
+        b_mid = (b_low + b_high) / 2.0
+        # 只要 K 線最高價 >= 區間下界 且 最低價 <= 區間上界，即視為價位區間重疊
+        count = int(np.sum((highs >= b_low) & (lows <= b_high)))
+        if count > 0:
+            rows.append(
+                {
+                    "price_bin": f"{b_low:.2f} ~ {b_high:.2f}",
+                    "bin_low": b_low,
+                    "bin_high": b_high,
+                    "bin_mid": b_mid,
+                    "overlap_count": count,
+                    "overlap_pct": round((count / total_bars) * 100.0, 2) if total_bars else 0.0,
+                }
+            )
+
+    result = pd.DataFrame(rows)
+    if not result.empty:
+        result = result.sort_values(by=["overlap_count", "bin_mid"], ascending=[False, True]).reset_index(drop=True)
+    return result
+
+
+def build_overlap_figure(ticker: str, df: pd.DataFrame, overlap_df: pd.DataFrame, current_price: float) -> plt.Figure:
+    fig, (ax_price, ax_hist) = plt.subplots(
+        1, 2, figsize=(12, 5), sharey=True, gridspec_kw={"width_ratios": [2.4, 1.2], "wspace": 0.05}
     )
 
-    for i, p in enumerate(hl_res["top_prices"]):
-        ax_p.axhline(
-            p, linestyle="--", linewidth=1.2, color="tab:blue", label="HL Top" if i == 0 else None
+    x_idx = np.arange(len(df))
+    ax_price.plot(x_idx, df["close"].to_numpy(dtype=float), label="Close (60m)", linewidth=1.4)
+    ax_price.axhline(current_price, linestyle="--", linewidth=1.1, label=f"Latest: {current_price:.2f}")
+    ax_price.set_title(f"{ticker} - 60m Close & Price Overlap")
+    ax_price.set_xlabel("Bar Index")
+    ax_price.set_ylabel("Price")
+    ax_price.grid(True, alpha=0.25)
+    ax_price.legend(loc="best")
+
+    if not overlap_df.empty:
+        ax_hist.barh(
+            overlap_df["bin_mid"].to_numpy(dtype=float),
+            overlap_df["overlap_count"].to_numpy(dtype=float),
+            height=(overlap_df["bin_high"] - overlap_df["bin_low"]).to_numpy(dtype=float) * 0.85,
+            alpha=0.8,
         )
-    for i, p in enumerate(body_res["top_prices"]):
-        ax_p.axhline(
-            p, linestyle=":", linewidth=1.4, color="tab:orange", label="Body Top" if i == 0 else None
-        )
-    for i, p in enumerate(open_res["top_prices"]):
-        ax_p.axhline(
-            p, linestyle="-.", linewidth=1.1, color="tab:green", label="Open Top" if i == 0 else None
-        )
-    for i, p in enumerate(close_res["top_prices"]):
-        ax_p.axhline(
-            p,
-            linestyle="-",
-            linewidth=1.0,
-            alpha=0.7,
-            color="tab:red",
-            label="Close Top" if i == 0 else None,
-        )
+        ax_hist.axhline(current_price, linestyle="--", linewidth=1.1)
+    ax_hist.set_title("Overlap Count")
+    ax_hist.set_xlabel("Bars")
+    ax_hist.grid(True, alpha=0.25)
 
-    step = max(1, total_bars // 6)
-    ax_p.set_xticks(x_idx[::step])
-    ax_p.set_xticklabels(
-        [recent_df.index[i].strftime("%m-%d %H:%M") for i in x_idx[::step]],
-        rotation=25,
-        ha="right",
-    )
-    ax_p.set_title(f"{ticker} 60m (Last {days}D)")
-    ax_p.set_ylabel("Price")
-    ax_p.grid(True, alpha=0.35)
-    ax_p.legend(loc="best", fontsize=8)
-
-    ax_hl = axes[1]
-    ax_hl.barh(
-        hl_res["df"]["price_level"], hl_res["df"]["overlap_count"], height=bar_h, color="tab:blue"
-    )
-    ax_hl.set_title(f"High-Low Range (Max: {hl_res['max_count']})")
-    ax_hl.set_xlabel("Bars Count")
-    ax_hl.grid(True, alpha=0.35)
-
-    ax_bd = axes[2]
-    ax_bd.barh(
-        body_res["df"]["price_level"],
-        body_res["df"]["overlap_count"],
-        height=bar_h,
-        color="tab:orange",
-    )
-    ax_bd.set_title(f"Open-Close Body (Max: {body_res['max_count']})")
-    ax_bd.set_xlabel("Bars Count")
-    ax_bd.grid(True, alpha=0.35)
-
-    ax_oc = axes[3]
-    ax_oc.barh(
-        open_res["df"]["price_level"],
-        open_res["df"]["overlap_count"],
-        height=bar_h * 0.45,
-        color="tab:green",
-        alpha=0.85,
-        label="Open",
-    )
-    ax_oc.barh(
-        close_res["df"]["price_level"] + bin_size * 0.45,
-        close_res["df"]["overlap_count"],
-        height=bar_h * 0.45,
-        color="tab:red",
-        alpha=0.75,
-        label="Close",
-    )
-    ax_oc.set_title(f"Open (Max:{open_res['max_count']}) / Close (Max:{close_res['max_count']})")
-    ax_oc.set_xlabel("Bars Count")
-    ax_oc.grid(True, alpha=0.35)
-    ax_oc.legend(loc="best", fontsize=8)
-
-    plt.tight_layout()
+    fig.tight_layout()
     return fig
 
 
-with st.form("strategy_form"):
-    c1, c2, c3, c4 = st.columns([2, 1, 1, 1])
-    with c1:
-        ticker = st.text_input("股票代號", value="2337.TW", help="台股加 .TW 或 .TWO，美股直接輸入代號").strip().upper()
-    with c2:
-        days = st.number_input("交易天數（days）", min_value=1, max_value=20, value=5, step=1)
-    with c3:
-        bin_size = st.number_input(
-            "價位間距（bin_size）",
-            min_value=0.01,
-            max_value=50.0,
-            value=0.1,
-            step=0.05,
-            format="%.2f",
-        )
-    with c4:
-        st.write("")
-        st.write("")
-        submitted = st.form_submit_button("執行分析", use_container_width=True)
+# ---------------------------------------------------------------------------
+# 側邊欄：帳密登入與每人獨立自選股管理
+# ---------------------------------------------------------------------------
+users_db = _load_users()
 
-if submitted or "last_query" in st.session_state:
+if "auth_user" not in st.session_state:
+    st.session_state.auth_user = None
+if "auth_display_name" not in st.session_state:
+    st.session_state.auth_display_name = ""
+
+st.sidebar.header("🔐 帳號登入")
+
+if st.session_state.auth_user is None:
+    with st.sidebar.form("login_form"):
+        input_user = st.text_input("帳號", placeholder="例如：oscar 或 guest")
+        input_pwd = st.text_input("密碼", type="password", placeholder="請輸入密碼")
+        submitted = st.form_submit_button("登入", use_container_width=True)
+
     if submitted:
-        st.session_state["last_query"] = (ticker, int(days), float(bin_size))
+        verified = _verify_login(input_user, input_pwd, users_db)
+        if verified:
+            st.session_state.auth_user, st.session_state.auth_display_name = verified
+            st.session_state.watchlist = load_user_watchlist(st.session_state.auth_user)
+            st.rerun()
+        else:
+            st.sidebar.error("帳號或密碼錯誤，請再試一次。")
 
-    q_ticker, q_days, q_bin = st.session_state["last_query"]
-    if not q_ticker:
-        st.warning("請先輸入股票代號。")
+    if "auth_users" not in st.secrets:
+        st.sidebar.caption("示範帳號：`oscar` / `guest`，密碼皆為 `1234`（可在 Streamlit Secrets 設定 `auth_users`）。")
+    st.info("請先在左側邊欄輸入帳號密碼登入，即可使用你的獨立自選股清單與 60 分K 價位重疊策略分析器。")
+    st.stop()
+
+# 已登入狀態
+current_user = st.session_state.auth_user
+current_display = st.session_state.auth_display_name
+
+st.sidebar.success(f"已登入：{current_display}（`{current_user}`）")
+if st.sidebar.button("登出", use_container_width=True):
+    st.session_state.auth_user = None
+    st.session_state.auth_display_name = ""
+    st.session_state.pop("watchlist", None)
+    st.rerun()
+
+if "watchlist" not in st.session_state or st.session_state.get("watchlist_owner") != current_user:
+    st.session_state.watchlist = load_user_watchlist(current_user)
+    st.session_state.watchlist_owner = current_user
+
+st.sidebar.divider()
+st.sidebar.subheader("📌 我的自選股清單")
+
+selected_watch = st.sidebar.selectbox(
+    "從自選股快速切換",
+    options=st.session_state.watchlist,
+    key=f"watch_select_{current_user}",
+)
+
+new_symbol = st.sidebar.text_input("新增股票代號", placeholder="例如 2330.TW 或 AAPL", key=f"new_sym_{current_user}")
+col_add, col_del = st.sidebar.columns(2)
+
+if col_add.button("➕ 加入", use_container_width=True):
+    sym = new_symbol.strip().upper()
+    if sym and sym not in st.session_state.watchlist:
+        st.session_state.watchlist.append(sym)
+        save_user_watchlist(current_user, st.session_state.watchlist)
+        st.rerun()
+
+if col_del.button("🗑️ 移除選中", use_container_width=True):
+    if len(st.session_state.watchlist) > 1 and selected_watch in st.session_state.watchlist:
+        st.session_state.watchlist.remove(selected_watch)
+        save_user_watchlist(current_user, st.session_state.watchlist)
+        st.rerun()
+
+st.sidebar.caption("目前清單：" + ", ".join(st.session_state.watchlist))
+if _has_gsheets_config():
+    st.sidebar.caption("☁️ 已啟用 Google Sheets 跨裝置同步")
+else:
+    st.sidebar.caption("🔗 未設定 Google Sheets，目前同步於網址參數（`?watch=...`）")
+
+
+# ---------------------------------------------------------------------------
+# 主畫面：60 分K 價位重疊策略分析器
+# ---------------------------------------------------------------------------
+st.title("📈 60 分K 價位重疊策略分析器")
+st.caption(f"目前使用者：{current_display}（`{current_user}`）｜自選股清單已與個人帳號綁定")
+
+col_t, col_d, col_b = st.columns([2, 1, 1])
+with col_t:
+    ticker = st.text_input("查詢股票代號", value=selected_watch).strip().upper()
+with col_d:
+    days = st.number_input("回看天數", min_value=1, max_value=365, value=20, step=1)
+with col_b:
+    bin_size = st.number_input("價位區間寬度（bin_size）", min_value=0.01, value=5.0, step=0.5)
+
+run_btn = st.button("🚀 執行分析", type="primary")
+
+if run_btn or ticker:
+    if not ticker:
+        st.warning("請先輸入或選擇股票代號。")
     else:
-        with st.spinner(f"正在下載 {q_ticker} 60 分K資料..."):
-            df = fetch_60m_data(q_ticker)
+        with st.spinner(f"正在抓取 {ticker} 近 {days} 天 60 分K 資料..."):
+            df = fetch_60m_data(ticker, int(days))
 
         if df.empty:
-            st.error("查無資料，請確認股票代號是否正確、yfinance 是否有資料，或稍後再試。")
+            st.error(f"查無 {ticker} 的 60 分K 資料，請確認代號是否正確或稍後再試。")
         else:
-            trading_days = df.index.normalize().unique()
-            target_days = trading_days[-q_days:]
-            recent_df = df[df.index.normalize().isin(target_days)].copy()
-            total_bars = len(recent_df)
+            latest_price = float(df["close"].iloc[-1])
+            overlap_df = _calc_range_overlap(df, float(bin_size))
 
-            if total_bars == 0:
-                st.warning("所選交易天數內沒有可用 K 線。")
+            m1, m2, m3 = st.columns(3)
+            m1.metric("最新收盤價（60m）", f"{latest_price:.2f}")
+            m2.metric("有效 60 分K 根數", f"{len(df)}")
+            if not overlap_df.empty:
+                top_row = overlap_df.iloc[0]
+                m3.metric("最高重疊區間", f"{top_row['price_bin']}（{int(top_row['overlap_count'])} 根）")
             else:
-                st.info(
-                    f"納入 {len(target_days)} 個交易日（{[str(d.date()) for d in target_days]}），"
-                    f"共 {total_bars} 根 60 分K（{recent_df.index.min()} ~ {recent_df.index.max()}）"
-                )
+                m3.metric("最高重疊區間", "無資料")
 
-                overall_min = float(recent_df["low"].min())
-                overall_max = float(recent_df["high"].max())
+            fig = build_overlap_figure(ticker, df, overlap_df, latest_price)
+            st.pyplot(fig, use_container_width=True)
+            plt.close(fig)
 
-                hl_res = _calc_range_overlap(
-                    recent_df["low"], recent_df["high"], q_bin, total_bars, overall_min, overall_max
-                )
-                body_low = np.minimum(recent_df["open"], recent_df["close"])
-                body_high = np.maximum(recent_df["open"], recent_df["close"])
-                body_res = _calc_range_overlap(
-                    body_low, body_high, q_bin, total_bars, overall_min, overall_max
-                )
-                open_res = _calc_range_overlap(
-                    recent_df["open"], recent_df["open"], q_bin, total_bars, overall_min, overall_max
-                )
-                close_res = _calc_range_overlap(
-                    recent_df["close"], recent_df["close"], q_bin, total_bars, overall_min, overall_max
-                )
-
-                m1, m2, m3, m4 = st.columns(4)
-                m1.metric("High-Low 最高次數", f"{hl_res['max_count']} / {total_bars}")
-                m1.caption(f"價位：{hl_res['top_prices']}")
-
-                m2.metric("Body 最高次數", f"{body_res['max_count']} / {total_bars}")
-                m2.caption(f"價位：{body_res['top_prices']}")
-
-                m3.metric("Open 最高次數", f"{open_res['max_count']} / {total_bars}")
-                m3.caption(f"價位：{open_res['top_prices']}")
-
-                m4.metric("Close 最高次數", f"{close_res['max_count']} / {total_bars}")
-                m4.caption(f"價位：{close_res['top_prices']}")
-
-                fig = build_overlap_figure(
-                    recent_df, q_ticker, q_days, q_bin, hl_res, body_res, open_res, close_res
-                )
-                st.pyplot(fig, use_container_width=True)
-                plt.close(fig)
-
-                tab1, tab2, tab3, tab4 = st.tabs([
-                    "High-Low 排行",
-                    "Body 排行",
-                    "Open 排行",
-                    "Close 排行",
-                ])
-                with tab1:
-                    st.dataframe(hl_res["sorted_table"], use_container_width=True)
-                with tab2:
-                    st.dataframe(body_res["sorted_table"], use_container_width=True)
-                with tab3:
-                    st.dataframe(open_res["sorted_table"], use_container_width=True)
-                with tab4:
-                    st.dataframe(close_res["sorted_table"], use_container_width=True)
+            st.subheader("📊 價位重疊統計排行")
+            if overlap_df.empty:
+                st.info("目前參數下沒有重疊區間，請調整 `bin_size` 或回看天數。")
+            else:
+                st.dataframe(overlap_df, use_container_width=True, hide_index=True)
